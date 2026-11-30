@@ -1,0 +1,1439 @@
+openapi: 3.1.0
+info:
+  title: Firewood API
+  version: 0.2.0
+  description: |
+    Черновик контракта по backend/README.md. Реализация API пока отсутствует.
+
+    Принятые для черновика решения:
+    - Все денежные значения — целые числа в копейках, валюта RUB.
+    - Один товар относится к одной категории; quantity — целое число продаваемых единиц товара.
+      Единицу продажи (упаковка, кубометр и т. п.) ещё нужно определить в бизнес-модели.
+    - Каталог доступен без авторизации. GET /api/v1/cart создаёт гостевую корзину и cookie,
+      если клиент ещё не имеет гостевой сессии или Bearer-токена.
+    - Гостевая корзина хранится на сервере и определяется HttpOnly-cookie firewood_cart.
+      В production cookie должна иметь Secure и SameSite=Lax. Корзина пользователя хранится в БД.
+    - Регистрация и вход — по электронной почте и паролю. Почта приводится к нижнему регистру
+      после удаления пробелов по краям; пароль передаётся без обрезки и нормализации.
+      Регистрация создаёт customer и сразу выдаёт сессию. Вход не создаёт нового пользователя.
+      При регистрации или входе гостевая корзина объединяется с пользовательской по product_id,
+      количества суммируются. Роль admin не назначается через публичное API.
+    - В production учётные данные передаются только по HTTPS. Пароль не возвращается в ответах,
+      не включается в URL или логи; проверка пароля и прав выполняется сервером.
+      Сервер хранит стойкий хеш пароля с индивидуальной солью, а не открытый пароль.
+    - Админские операции требуют Bearer-токен и роль admin.
+    - Оформление создаёт внутренний чек-заявку, фиксирует позиции и контакты и очищает корзину.
+      Контакты — имя, электронная почта и необязательный Telegram.
+      Онлайн-оплата, стоимость доставки и управление статусами заказа в этот черновик не входят.
+      total_price — только стоимость товаров. Чек не является фискальным документом.
+    - Передачу чека отдельному сервису следует организовать через надёжную внутреннюю очередь/outbox.
+      Протокол этого сервиса не входит в публичное API.
+    - Изображения загружает администратор; файлы хранятся в S3, API возвращает публичный URL.
+      storage_key и учётные данные S3 не входят в ответы. Размеры изображения не обязательны.
+    - Сроки жизни сессий, rate limit и правила объединения корзин нужно согласовать при реализации.
+servers:
+  - url: http://localhost:8080
+    description: Локальная разработка
+tags:
+  - name: Catalog
+    description: Категории и товары
+  - name: Cart
+    description: Корзина гостя или авторизованного пользователя
+  - name: Checkout
+    description: Оформление внутреннего чека
+  - name: Auth
+    description: Регистрация по электронной почте и паролю, вход и сессии
+  - name: PickupLocations
+    description: Адреса самовывоза
+  - name: Admin
+    description: Управление ассортиментом, изображениями и адресами самовывоза
+paths:
+  /api/v1/categories:
+    get:
+      tags:
+        - Catalog
+      summary: Получить все категории дров
+      operationId: getCategories
+      responses:
+        '200':
+          description: Список категорий; пустой список возвращается как []
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/Category'
+        '500':
+          $ref: '#/components/responses/InternalError'
+  /api/v1/categories/{category_id}:
+    parameters:
+      - $ref: '#/components/parameters/CategoryId'
+    get:
+      tags:
+        - Catalog
+      summary: Получить категорию
+      operationId: getCategory
+      responses:
+        '200':
+          description: Категория найдена
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Category'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '500':
+          $ref: '#/components/responses/InternalError'
+  /api/v1/products:
+    get:
+      tags:
+        - Catalog
+      summary: Получить товары с возможностью фильтрации по категории
+      operationId: getProducts
+      parameters:
+        - name: category_id
+          in: query
+          schema:
+            $ref: '#/components/schemas/UUID'
+          description: Без фильтра возвращаются товары всех категорий
+        - $ref: '#/components/parameters/Limit'
+        - $ref: '#/components/parameters/Offset'
+      responses:
+        '200':
+          description: Страница товаров; сортировка по id по возрастанию
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ProductPage'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '500':
+          $ref: '#/components/responses/InternalError'
+  /api/v1/products/{product_id}:
+    parameters:
+      - $ref: '#/components/parameters/ProductId'
+    get:
+      tags:
+        - Catalog
+      summary: Получить товар
+      operationId: getProduct
+      responses:
+        '200':
+          description: Товар найден
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Product'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '500':
+          $ref: '#/components/responses/InternalError'
+  /api/v1/pickup-locations:
+    get:
+      tags:
+        - PickupLocations
+      summary: Получить адреса самовывоза
+      operationId: getPickupLocations
+      responses:
+        '200':
+          description: Адреса для выбора при оформлении чека
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/PickupLocation'
+        '500':
+          $ref: '#/components/responses/InternalError'
+  /api/v1/cart:
+    get:
+      tags:
+        - Cart
+      summary: Получить или создать свою корзину
+      operationId: getCart
+      description: |
+        При наличии Bearer-токена возвращает корзину пользователя, иначе — корзину по cookie.
+        Если нет обоих, создаёт пустую гостевую корзину и устанавливает cookie.
+        Невалидный Bearer-токен возвращает 401, а не переключает запрос в гостевой режим.
+        Недействительная/истёкшая гостевая cookie заменяется новой с пустой корзиной.
+        Сервер пересчитывает цены и доступность. Для удалённого товара сохраняется последняя
+        известная информация с is_available=false. Cookie не даёт прав пользователя или администратора.
+      security:
+        - BearerAuth: []
+        - GuestCart: []
+        - {}
+      responses:
+        '200':
+          description: Текущее содержимое корзины
+          headers:
+            Set-Cookie:
+              description: |
+                Только для новой гостевой сессии; в production добавляется Secure.
+                Срок жизни настраивается сервером; persistent cookie позволяет пережить перезапуск браузера.
+              schema:
+                type: string
+              example: firewood_cart=opaque-session-token; Path=/api/v1; HttpOnly; SameSite=Lax; Max-Age=2592000
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Cart'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '500':
+          $ref: '#/components/responses/InternalError'
+  /api/v1/cart/items/{product_id}:
+    parameters:
+      - $ref: '#/components/parameters/ProductId'
+    put:
+      tags:
+        - Cart
+      summary: Добавить товар или установить его количество
+      operationId: setCartItem
+      description: |
+        quantity заменяет количество, а не прибавляется к нему. Стоимость вычисляется сервером.
+        Для удаления используется DELETE. Перед первым изменением гостевой корзины вызовите GET /cart.
+      security:
+        - BearerAuth: []
+        - GuestCart: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/SetCartItemRequest'
+      responses:
+        '200':
+          $ref: '#/components/responses/CartResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '500':
+          $ref: '#/components/responses/InternalError'
+    delete:
+      tags:
+        - Cart
+      summary: Удалить товар из своей корзины
+      operationId: deleteCartItem
+      description: Если позиции уже нет, возвращает текущую корзину без ошибки.
+      security:
+        - BearerAuth: []
+        - GuestCart: []
+      responses:
+        '200':
+          $ref: '#/components/responses/CartResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '500':
+          $ref: '#/components/responses/InternalError'
+  /api/v1/auth/register:
+    post:
+      tags:
+        - Auth
+      summary: Создать аккаунт по почте и паролю
+      operationId: register
+      description: |
+        Создаёт нового пользователя с ролью customer и сразу возвращает сессию.
+        Почта уникальна после trim и приведения к нижнему регистру; повтор — 409 email_already_exists.
+        Пароль принимается точно как введён: без trim и нормализации, от 8 до 128 символов.
+        Поле role и любые другие неизвестные поля не принимаются.
+        Если передана действующая гостевая cookie, корзина атомарно переносится в пользовательскую,
+        а гостевая сессия отзывается. Количества одинаковых товаров суммируются.
+        Пароль, его хеш и соль не возвращаются клиенту и не записываются в логи.
+      security:
+        - GuestCart: []
+        - {}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/RegisterRequest'
+      responses:
+        '201':
+          description: Аккаунт создан, пользователь авторизован
+          headers:
+            Cache-Control:
+              description: Ответ с токеном не кешируется
+              schema:
+                type: string
+                const: no-store
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AuthSession'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '409':
+          description: Почта уже зарегистрирована
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+              example:
+                type: about:blank
+                title: Почта уже используется
+                status: 409
+                code: email_already_exists
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        '500':
+          $ref: '#/components/responses/InternalError'
+  /api/v1/auth/login:
+    post:
+      tags:
+        - Auth
+      summary: Войти по почте и паролю
+      operationId: login
+      description: |
+        Проверяет пароль существующего аккаунта и выдаёт сессию. Новый аккаунт не создаётся.
+        Почта приводится к нижнему регистру после trim. Пароль не обрезается и не нормализуется.
+        Несуществующая почта и неверный пароль возвращают одинаковый 401 invalid_credentials.
+        Если передана действующая гостевая cookie, её корзина атомарно объединяется с пользовательской
+        по product_id, количества суммируются, гостевая сессия отзывается.
+        Без cookie существующая корзина пользователя сохраняется. Роль определяется только сервером.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/LoginRequest'
+      responses:
+        '200':
+          description: Пользователь авторизован
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AuthSession'
+          headers:
+            Cache-Control:
+              description: Ответ с токеном не кешируется
+              schema:
+                type: string
+                const: no-store
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          description: Неверная почта или пароль
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+              example:
+                type: about:blank
+                title: Неверная почта или пароль
+                status: 401
+                code: invalid_credentials
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        '500':
+          $ref: '#/components/responses/InternalError'
+      security:
+        - GuestCart: []
+        - {}
+  /api/v1/auth/me:
+    get:
+      tags:
+        - Auth
+      summary: Получить текущего пользователя
+      operationId: getCurrentUser
+      security:
+        - BearerAuth: []
+      responses:
+        '200':
+          description: Текущий пользователь
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/User'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '500':
+          $ref: '#/components/responses/InternalError'
+  /api/v1/auth/logout:
+    post:
+      tags:
+        - Auth
+      summary: Завершить текущую сессию пользователя
+      operationId: logout
+      description: Отзывает текущий Bearer-токен. Пользовательская корзина сохраняется в БД.
+      security:
+        - BearerAuth: []
+      responses:
+        '204':
+          description: Сессия завершена
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '500':
+          $ref: '#/components/responses/InternalError'
+  /api/v1/receipts:
+    post:
+      tags:
+        - Checkout
+      summary: Оформить чек из своей корзины
+      operationId: createReceipt
+      description: |
+        Принимает имя, электронную почту, необязательный Telegram и способ получения.
+        Состав и цены берутся из серверной корзины. Авторизация аккаунта не обязательна:
+        гостевой клиент передаёт cookie своей корзины.
+        Сервер заново проверяет доступность товаров, пункт самовывоза и expected_total_price.
+        Пустая корзина, удалённый товар/пункт или изменившаяся сумма — 409.
+        При ошибке корзина не очищается. Снимок чека, очистка корзины и событие для отправки
+        фиксируются атомарно. Повтор с тем же Idempotency-Key и телом возвращает исходный чек,
+        даже после очистки корзины; другое тело с тем же ключом — 409.
+        Идемпотентность изолирована по владельцу и хранится не менее 24 часов.
+      security:
+        - BearerAuth: []
+        - GuestCart: []
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreateReceiptRequest'
+            examples:
+              delivery:
+                summary: Доставка на указанный адрес
+                value:
+                  customer:
+                    name: Покупатель
+                    email: buyer@example.com
+                  delivery:
+                    type: delivery
+                    address: Адрес покупателя
+                  expected_total_price: 125000
+              pickup:
+                summary: Самовывоз
+                value:
+                  customer:
+                    name: Покупатель
+                    email: buyer@example.com
+                  delivery:
+                    type: pickup
+                    pickup_location_id: 550e8400-e29b-41d4-a716-446655440000
+                  expected_total_price: 125000
+      responses:
+        '201':
+          description: Чек оформлен; повтор идемпотентного запроса возвращает тот же ответ
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Receipt'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '500':
+          $ref: '#/components/responses/InternalError'
+  /api/v1/receipts/{receipt_id}:
+    parameters:
+      - $ref: '#/components/parameters/ReceiptId'
+    get:
+      tags:
+        - Checkout
+      summary: Получить свой чек
+      operationId: getReceipt
+      description: |
+        Доступен только создавшему чек пользователю или гостевой сессии. Для чужого чека — 404.
+        UUID сам по себе не даёт доступа к контактам. Гостевые чеки не переносятся при входе;
+        после отзыва/истечения гостевой сессии через это API они недоступны.
+      security:
+        - BearerAuth: []
+        - GuestCart: []
+      responses:
+        '200':
+          description: Неизменяемый снимок оформленного чека
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Receipt'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '500':
+          $ref: '#/components/responses/InternalError'
+  /api/v1/admin/categories:
+    post:
+      tags:
+        - Admin
+      summary: Создать категорию
+      operationId: createCategory
+      description: Требуется роль admin. Все image_ids должны указывать на загруженные изображения.
+      security:
+        - BearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CategoryInput'
+      responses:
+        '201':
+          $ref: '#/components/responses/CategoryResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '500':
+          $ref: '#/components/responses/InternalError'
+  /api/v1/admin/categories/{category_id}:
+    parameters:
+      - $ref: '#/components/parameters/CategoryId'
+    put:
+      tags:
+        - Admin
+      summary: Полностью обновить категорию
+      operationId: replaceCategory
+      description: Требуется роль admin. Порядок image_ids задаёт порядок изображений.
+      security:
+        - BearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CategoryInput'
+      responses:
+        '200':
+          $ref: '#/components/responses/CategoryResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '500':
+          $ref: '#/components/responses/InternalError'
+    delete:
+      tags:
+        - Admin
+      summary: Удалить категорию
+      operationId: deleteCategory
+      description: Требуется роль admin. Категория с существующими товарами не удаляется — 409. Файлы изображений не удаляются.
+      security:
+        - BearerAuth: []
+      responses:
+        '204':
+          description: Объект удалён
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '500':
+          $ref: '#/components/responses/InternalError'
+  /api/v1/admin/products:
+    post:
+      tags:
+        - Admin
+      summary: Создать товар
+      operationId: createProduct
+      description: Требуется роль admin. category_id должен указывать на существующую категорию.
+      security:
+        - BearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ProductInput'
+      responses:
+        '201':
+          $ref: '#/components/responses/ProductResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '500':
+          $ref: '#/components/responses/InternalError'
+  /api/v1/admin/products/{product_id}:
+    parameters:
+      - $ref: '#/components/parameters/ProductId'
+    put:
+      tags:
+        - Admin
+      summary: Полностью обновить товар
+      operationId: replaceProduct
+      description: Требуется роль admin. Новая цена не меняет ранее оформленные чеки.
+      security:
+        - BearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ProductInput'
+      responses:
+        '200':
+          $ref: '#/components/responses/ProductResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '500':
+          $ref: '#/components/responses/InternalError'
+    delete:
+      tags:
+        - Admin
+      summary: Удалить товар
+      operationId: deleteProduct
+      description: Требуется роль admin. Товар удаляется из каталога. В корзинах он становится недоступным и блокирует оформление;
+        чеки сохраняются.
+      security:
+        - BearerAuth: []
+      responses:
+        '204':
+          description: Объект удалён
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '500':
+          $ref: '#/components/responses/InternalError'
+  /api/v1/admin/pickup-locations:
+    post:
+      tags:
+        - Admin
+      summary: Создать адрес самовывоза
+      operationId: createPickupLocation
+      description: 'Требуется роль admin. '
+      security:
+        - BearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/PickupLocationInput'
+      responses:
+        '201':
+          $ref: '#/components/responses/PickupLocationResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '500':
+          $ref: '#/components/responses/InternalError'
+  /api/v1/admin/pickup-locations/{pickup_location_id}:
+    parameters:
+      - $ref: '#/components/parameters/PickupLocationId'
+    put:
+      tags:
+        - Admin
+      summary: Полностью обновить адрес самовывоза
+      operationId: replacePickupLocation
+      description: Требуется роль admin. Ранее оформленные чеки сохраняют прежний адрес.
+      security:
+        - BearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/PickupLocationInput'
+      responses:
+        '200':
+          $ref: '#/components/responses/PickupLocationResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '500':
+          $ref: '#/components/responses/InternalError'
+    delete:
+      tags:
+        - Admin
+      summary: Удалить адрес самовывоза
+      operationId: deletePickupLocation
+      description: Требуется роль admin. Ранее оформленные чеки сохраняют снимок адреса.
+      security:
+        - BearerAuth: []
+      responses:
+        '204':
+          description: Объект удалён
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '500':
+          $ref: '#/components/responses/InternalError'
+  /api/v1/admin/images:
+    post:
+      tags:
+        - Admin
+      summary: Загрузить изображение категории
+      operationId: uploadImage
+      description: |
+        Требуется роль admin. Сервер проверяет фактический формат и сохраняет файл в S3.
+        Предложенные ограничения: JPEG, PNG или WebP, максимум 10 MiB; SVG не допускается.
+        Полученный id используется в CategoryInput.image_ids.
+      security:
+        - BearerAuth: []
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              type: object
+              additionalProperties: false
+              required:
+                - file
+              properties:
+                file:
+                  type: string
+                  format: binary
+            encoding:
+              file:
+                contentType: image/jpeg, image/png, image/webp
+      responses:
+        '201':
+          description: Изображение загружено
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Image'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '413':
+          $ref: '#/components/responses/PayloadTooLarge'
+        '415':
+          $ref: '#/components/responses/UnsupportedMediaType'
+        '500':
+          $ref: '#/components/responses/InternalError'
+  /api/v1/admin/images/{image_id}:
+    parameters:
+      - $ref: '#/components/parameters/ImageId'
+    delete:
+      tags:
+        - Admin
+      summary: Удалить неиспользуемое изображение
+      operationId: deleteImage
+      description: Требуется роль admin. Если изображение используется категорией, возвращает 409.
+      security:
+        - BearerAuth: []
+      responses:
+        '204':
+          description: Изображение удалено; сервер также обеспечивает удаление файла из S3
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '500':
+          $ref: '#/components/responses/InternalError'
+components:
+  securitySchemes:
+    BearerAuth:
+      type: http
+      scheme: bearer
+      description: |
+        Токен из POST /api/v1/auth/register или POST /api/v1/auth/login.
+        Если одновременно переданы токен и cookie, приоритет у токена.
+        Невалидный токен не допускает переключения на гостевую сессию.
+        Для /admin/* дополнительно проверяется роль admin; обычный пользователь получает 403.
+    GuestCart:
+      type: apiKey
+      in: cookie
+      name: firewood_cart
+      description: |
+        Непрозрачный токен гостевой сессии из GET /api/v1/cart. Не даёт прав пользователя или администратора.
+        Для изменяющих запросов с cookie сервер проверяет Origin; для браузерного клиента требуется credentials.
+  parameters:
+    CategoryId:
+      name: category_id
+      in: path
+      required: true
+      schema:
+        $ref: '#/components/schemas/UUID'
+    ProductId:
+      name: product_id
+      in: path
+      required: true
+      schema:
+        $ref: '#/components/schemas/UUID'
+    PickupLocationId:
+      name: pickup_location_id
+      in: path
+      required: true
+      schema:
+        $ref: '#/components/schemas/UUID'
+    ImageId:
+      name: image_id
+      in: path
+      required: true
+      schema:
+        $ref: '#/components/schemas/UUID'
+    ReceiptId:
+      name: receipt_id
+      in: path
+      required: true
+      schema:
+        $ref: '#/components/schemas/UUID'
+    Limit:
+      name: limit
+      in: query
+      schema:
+        type: integer
+        minimum: 1
+        maximum: 100
+        default: 20
+    Offset:
+      name: offset
+      in: query
+      schema:
+        type: integer
+        minimum: 0
+        default: 0
+    IdempotencyKey:
+      name: Idempotency-Key
+      in: header
+      required: true
+      schema:
+        $ref: '#/components/schemas/UUID'
+      description: Новый UUID для каждого нового оформления; при повторе запроса используется прежний UUID
+  schemas:
+    UUID:
+      type: string
+      format: uuid
+      examples:
+        - 550e8400-e29b-41d4-a716-446655440000
+    Money:
+      type: integer
+      format: int64
+      minimum: 0
+      examples:
+        - 125000
+      description: Сумма в копейках, валюта RUB; 125000 означает 1250 рублей
+    Image:
+      type: object
+      additionalProperties: false
+      required:
+        - id
+        - url
+      properties:
+        id:
+          $ref: '#/components/schemas/UUID'
+        url:
+          type: string
+          format: uri
+          description: Публичный URL, формируется сервером из внутреннего ключа S3
+          examples:
+            - https://cdn.example.com/firewood/images/birch.webp
+    Category:
+      type: object
+      additionalProperties: false
+      required:
+        - id
+        - title
+        - description
+        - images
+      properties:
+        id:
+          $ref: '#/components/schemas/UUID'
+        title:
+          type: string
+          minLength: 1
+        description:
+          type: string
+          description: Полное описание, допускает несколько абзацев
+        images:
+          type: array
+          uniqueItems: true
+          description: В порядке отображения, без повторяющихся id
+          items:
+            $ref: '#/components/schemas/Image'
+    CategoryInput:
+      type: object
+      additionalProperties: false
+      required:
+        - title
+        - description
+        - image_ids
+      properties:
+        title:
+          type: string
+          minLength: 1
+        description:
+          type: string
+          description: Полное описание, допускает несколько абзацев
+        image_ids:
+          type: array
+          uniqueItems: true
+          description: ID загруженных изображений в порядке отображения; [] убирает все изображения
+          items:
+            $ref: '#/components/schemas/UUID'
+    Product:
+      type: object
+      additionalProperties: false
+      required:
+        - id
+        - category_id
+        - title
+        - description
+        - price
+      properties:
+        id:
+          $ref: '#/components/schemas/UUID'
+        category_id:
+          $ref: '#/components/schemas/UUID'
+        title:
+          type: string
+          minLength: 1
+        description:
+          type: string
+        price:
+          $ref: '#/components/schemas/Money'
+    ProductInput:
+      type: object
+      additionalProperties: false
+      required:
+        - category_id
+        - title
+        - description
+        - price
+      properties:
+        category_id:
+          $ref: '#/components/schemas/UUID'
+        title:
+          type: string
+          minLength: 1
+        description:
+          type: string
+        price:
+          $ref: '#/components/schemas/Money'
+    ProductPage:
+      type: object
+      additionalProperties: false
+      required:
+        - items
+        - total
+        - limit
+        - offset
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/Product'
+        total:
+          type: integer
+          minimum: 0
+          description: Число товаров с учётом фильтра, до применения limit и offset
+        limit:
+          type: integer
+          minimum: 1
+          maximum: 100
+        offset:
+          type: integer
+          minimum: 0
+    PickupLocation:
+      type: object
+      additionalProperties: false
+      required:
+        - id
+        - title
+        - address
+      properties:
+        id:
+          $ref: '#/components/schemas/UUID'
+        title:
+          type: string
+          minLength: 1
+        address:
+          type: string
+          minLength: 1
+    PickupLocationInput:
+      type: object
+      additionalProperties: false
+      required:
+        - title
+        - address
+      properties:
+        title:
+          type: string
+          minLength: 1
+        address:
+          type: string
+          minLength: 1
+    SetCartItemRequest:
+      type: object
+      additionalProperties: false
+      required:
+        - quantity
+      properties:
+        quantity:
+          type: integer
+          minimum: 1
+    CartItem:
+      type: object
+      additionalProperties: false
+      required:
+        - product_id
+        - title
+        - unit_price
+        - quantity
+        - subtotal
+        - is_available
+      properties:
+        product_id:
+          $ref: '#/components/schemas/UUID'
+        title:
+          type: string
+        unit_price:
+          $ref: '#/components/schemas/Money'
+        quantity:
+          type: integer
+          minimum: 1
+        subtotal:
+          $ref: '#/components/schemas/Money'
+          description: unit_price * quantity, вычисляется сервером
+        is_available:
+          type: boolean
+          description: Недоступный товар нужно удалить из корзины перед оформлением
+    Cart:
+      type: object
+      additionalProperties: false
+      required:
+        - id
+        - items
+        - total_price
+      properties:
+        id:
+          $ref: '#/components/schemas/UUID'
+        items:
+          type: array
+          description: Не более одной позиции на product_id
+          items:
+            $ref: '#/components/schemas/CartItem'
+        total_price:
+          $ref: '#/components/schemas/Money'
+          description: Сумма subtotal всех позиций; для пустой корзины — 0
+    RegisterRequest:
+      type: object
+      additionalProperties: false
+      required:
+        - email
+        - password
+      properties:
+        email:
+          type: string
+          format: email
+          minLength: 1
+          maxLength: 254
+          description: Почта аккаунта; пробелы по краям удаляются, регистр не учитывается
+          examples:
+            - buyer@example.com
+        password:
+          type: string
+          format: password
+          writeOnly: true
+          minLength: 8
+          maxLength: 128
+          description: Пароль без обрезки пробелов и нормализации; минимум 8 символов
+    LoginRequest:
+      type: object
+      additionalProperties: false
+      required:
+        - email
+        - password
+      properties:
+        email:
+          type: string
+          format: email
+          minLength: 1
+          maxLength: 254
+          description: Почта аккаунта; пробелы по краям удаляются, регистр не учитывается
+          examples:
+            - buyer@example.com
+        password:
+          type: string
+          format: password
+          writeOnly: true
+          minLength: 1
+          maxLength: 128
+          description: Точный пароль аккаунта, без обрезки пробелов и нормализации
+    User:
+      type: object
+      additionalProperties: false
+      required:
+        - id
+        - email
+        - role
+      description: Публичные данные аккаунта; пароль, его хеш и соль никогда не входят в ответ
+      properties:
+        id:
+          $ref: '#/components/schemas/UUID'
+        email:
+          type: string
+          format: email
+          minLength: 1
+          maxLength: 254
+          description: Почта аккаунта; пробелы по краям удаляются, регистр не учитывается
+          examples:
+            - buyer@example.com
+        role:
+          type: string
+          enum:
+            - customer
+            - admin
+    AuthSession:
+      type: object
+      additionalProperties: false
+      required:
+        - access_token
+        - token_type
+        - expires_at
+        - user
+      properties:
+        access_token:
+          type: string
+          minLength: 1
+        token_type:
+          type: string
+          const: Bearer
+        expires_at:
+          type: string
+          format: date-time
+        user:
+          $ref: '#/components/schemas/User'
+    CustomerContact:
+      type: object
+      additionalProperties: false
+      required:
+        - name
+        - email
+      properties:
+        name:
+          type: string
+          minLength: 1
+        email:
+          type: string
+          format: email
+          minLength: 1
+          maxLength: 254
+        telegram:
+          type: string
+          minLength: 1
+          description: Telegram username без @; если не задан, поле отсутствует
+    CourierDelivery:
+      type: object
+      additionalProperties: false
+      required:
+        - type
+        - address
+      properties:
+        type:
+          type: string
+          const: delivery
+        address:
+          type: string
+          minLength: 1
+    PickupDelivery:
+      type: object
+      additionalProperties: false
+      required:
+        - type
+        - pickup_location_id
+      properties:
+        type:
+          type: string
+          const: pickup
+        pickup_location_id:
+          $ref: '#/components/schemas/UUID'
+    DeliveryRequest:
+      oneOf:
+        - $ref: '#/components/schemas/CourierDelivery'
+        - $ref: '#/components/schemas/PickupDelivery'
+      discriminator:
+        propertyName: type
+        mapping:
+          delivery: '#/components/schemas/CourierDelivery'
+          pickup: '#/components/schemas/PickupDelivery'
+    CreateReceiptRequest:
+      type: object
+      additionalProperties: false
+      required:
+        - customer
+        - delivery
+        - expected_total_price
+      properties:
+        customer:
+          $ref: '#/components/schemas/CustomerContact'
+        delivery:
+          $ref: '#/components/schemas/DeliveryRequest'
+        expected_total_price:
+          $ref: '#/components/schemas/Money'
+          description: Сумма из последнего ответа корзины; при изменении — 409
+    ReceiptItem:
+      type: object
+      additionalProperties: false
+      required:
+        - product_id
+        - title
+        - unit_price
+        - quantity
+        - subtotal
+      properties:
+        product_id:
+          $ref: '#/components/schemas/UUID'
+        title:
+          type: string
+        unit_price:
+          $ref: '#/components/schemas/Money'
+        quantity:
+          type: integer
+          minimum: 1
+        subtotal:
+          $ref: '#/components/schemas/Money'
+          description: unit_price * quantity, вычисляется сервером
+      description: Неизменяемый снимок позиции на момент оформления
+    ReceiptPickup:
+      type: object
+      additionalProperties: false
+      required:
+        - type
+        - pickup_location
+      properties:
+        type:
+          type: string
+          const: pickup
+        pickup_location:
+          $ref: '#/components/schemas/PickupLocation'
+          description: Снимок адреса самовывоза на момент оформления
+    ReceiptDelivery:
+      oneOf:
+        - $ref: '#/components/schemas/CourierDelivery'
+        - $ref: '#/components/schemas/ReceiptPickup'
+      discriminator:
+        propertyName: type
+        mapping:
+          delivery: '#/components/schemas/CourierDelivery'
+          pickup: '#/components/schemas/ReceiptPickup'
+    Receipt:
+      type: object
+      additionalProperties: false
+      required:
+        - id
+        - cart_id
+        - items
+        - total_price
+        - customer
+        - delivery
+        - created_at
+      properties:
+        id:
+          $ref: '#/components/schemas/UUID'
+        cart_id:
+          $ref: '#/components/schemas/UUID'
+        items:
+          type: array
+          minItems: 1
+          items:
+            $ref: '#/components/schemas/ReceiptItem'
+        total_price:
+          $ref: '#/components/schemas/Money'
+          description: Сумма subtotal позиций на момент оформления, без стоимости доставки
+        customer:
+          $ref: '#/components/schemas/CustomerContact'
+        delivery:
+          $ref: '#/components/schemas/ReceiptDelivery'
+        created_at:
+          type: string
+          format: date-time
+    Problem:
+      type: object
+      description: Problem Details (RFC 9457) с прикладным кодом и ошибками полей
+      required:
+        - type
+        - title
+        - status
+        - code
+      properties:
+        type:
+          type: string
+          format: uri-reference
+          examples:
+            - about:blank
+        title:
+          type: string
+        status:
+          type: integer
+          minimum: 400
+          maximum: 599
+        detail:
+          type: string
+        instance:
+          type: string
+          format: uri-reference
+        code:
+          type: string
+          description: |
+            Стабильный прикладной код, например validation_error, invalid_credentials, email_already_exists,
+            empty_cart, product_unavailable, pickup_location_unavailable, cart_price_changed,
+            idempotency_conflict или resource_in_use.
+        errors:
+          type: array
+          items:
+            type: object
+            additionalProperties: false
+            required:
+              - field
+              - message
+            properties:
+              field:
+                type: string
+                description: Путь к полю, например customer.email
+              message:
+                type: string
+  responses:
+    CategoryResponse:
+      description: Категория сохранена
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Category'
+    ProductResponse:
+      description: Товар сохранён
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Product'
+    PickupLocationResponse:
+      description: Адрес самовывоза сохранён
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/PickupLocation'
+    CartResponse:
+      description: Корзина с пересчитанной стоимостью
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Cart'
+    BadRequest:
+      description: Невалидный запрос или некорректная ссылка на связанный объект
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/Problem'
+          example:
+            type: about:blank
+            title: Некорректный запрос
+            status: 400
+            code: validation_error
+            errors:
+              - field: quantity
+                message: Количество должно быть целым числом не меньше 1
+    Unauthorized:
+      description: Нет действующей сессии или Bearer-токена; учётные данные недействительны
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/Problem'
+    Forbidden:
+      description: Недостаточно прав; для операции требуется роль admin
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/Problem'
+    NotFound:
+      description: Объект не найден или недоступен текущему владельцу
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/Problem'
+    Conflict:
+      description: |
+        Конфликт с текущим состоянием: пустая/изменившаяся корзина, недоступный товар/пункт самовывоза,
+        занятый объект либо конфликт Idempotency-Key.
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/Problem'
+    PayloadTooLarge:
+      description: Размер изображения превышает 10 MiB
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/Problem'
+    UnsupportedMediaType:
+      description: Формат изображения не поддерживается
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/Problem'
+    TooManyRequests:
+      description: Превышен лимит попыток регистрации или входа
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/Problem'
+      headers:
+        Retry-After:
+          description: Через сколько секунд можно повторить запрос
+          schema:
+            type: integer
+            minimum: 1
+    InternalError:
+      description: Внутренняя ошибка; ответ не содержит внутренних деталей или секретов
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/Problem'
+          example:
+            type: about:blank
+            title: Внутренняя ошибка сервера
+            status: 500
+            code: internal_error
