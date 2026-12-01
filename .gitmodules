@@ -1,0 +1,4 @@
+[submodule "frontend"]
+	path = frontend
+	url = git@github.com:is-web-y28/m3305-griaznukhin-frontend.git
+	branch = project
