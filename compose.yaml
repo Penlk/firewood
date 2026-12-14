@@ -1,0 +1,111 @@
+name: firewood
+
+x-go-build: &go-build
+  context: .
+  dockerfile: backend/deploy/Dockerfile
+
+x-backend: &backend
+  DATABASE_URL: postgres://firewood@postgres:5432/firewood?sslmode=disable
+  PGPASSWORD: ${POSTGRES_PASSWORD:-firewood-dev}
+  S3_ENDPOINT: http://minio:9000
+  S3_BUCKET: firewood
+  S3_ACCESS_KEY: firewood
+  S3_SECRET_KEY: ${S3_SECRET_KEY:-firewood-local-storage}
+
+services:
+  postgres:
+    image: postgres:17.6
+    environment:
+      POSTGRES_DB: firewood
+      POSTGRES_USER: firewood
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-firewood-dev}
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "firewood", "-d", "firewood"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+
+  minio:
+    image: ${MINIO_IMAGE:-pgsty/minio@sha256:b6bfe7239bfc83fb90d31612d9704d86039dd714f7904b3f1ad68f211e602372}
+    command: server /data
+    environment:
+      MINIO_ROOT_USER: firewood
+      MINIO_ROOT_PASSWORD: ${S3_SECRET_KEY:-firewood-local-storage}
+    volumes:
+      - images:/data
+    healthcheck:
+      test: ["CMD", "mc", "ready", "local"]
+      interval: 3s
+      timeout: 4s
+      retries: 20
+
+  mailpit:
+    image: axllent/mailpit:v1.27
+    ports:
+      - "127.0.0.1:8025:8025"
+
+  api:
+    build: *go-build
+    environment:
+      <<: *backend
+      PUBLIC_URL: ${PUBLIC_URL:-http://127.0.0.1:8080}
+      SECURE_COOKIES: ${SECURE_COOKIES:-false}
+      ADMIN_EMAIL: ${ADMIN_EMAIL:-admin@firewood.test}
+      ADMIN_PASSWORD: ${ADMIN_PASSWORD:-FirewoodDemo123!}
+      YANDEX_CLIENT_ID: ${YANDEX_CLIENT_ID:-}
+      VK_CLIENT_ID: ${VK_CLIENT_ID:-}
+      ALLOWED_ORIGINS: ${ALLOWED_ORIGINS:-http://127.0.0.1:5173,http://localhost:5173,http://127.0.0.1:8080,http://localhost:8080}
+    ports:
+      - "127.0.0.1:8080:8080"
+    depends_on:
+      postgres: {condition: service_healthy}
+      minio: {condition: service_healthy}
+    healthcheck:
+      test: ["CMD", "wget", "-q", "--spider", "http://127.0.0.1:8080/ready"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+
+  worker:
+    build: *go-build
+    command: ["/app/worker"]
+    restart: unless-stopped
+    environment:
+      <<: *backend
+      SMTP_ADDR: mailpit:1025
+      MAIL_FROM: orders@firewood.test
+    depends_on:
+      api: {condition: service_healthy}
+      mailpit: {condition: service_started}
+
+  web:
+    build:
+      context: .
+      dockerfile: backend/deploy/web.Dockerfile
+    ports:
+      - "127.0.0.1:5173:80"
+    healthcheck:
+      test: ["CMD", "wget", "-q", "--spider", "http://127.0.0.1/api/v1/categories"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+    depends_on:
+      api: {condition: service_healthy, restart: true}
+
+  test:
+    profiles: [test]
+    build:
+      <<: *go-build
+      target: source
+    environment:
+      TEST_DATABASE_URL: postgres://firewood@postgres:5432/firewood?sslmode=disable
+      PGPASSWORD: ${POSTGRES_PASSWORD:-firewood-dev}
+    command: ["go", "test", "-count=1", "./..."]
+    depends_on:
+      postgres: {condition: service_healthy}
+
+volumes:
+  pgdata:
+  images:

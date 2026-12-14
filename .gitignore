@@ -1,0 +1,4 @@
+/.env
+/backend/.env
+/backend/bin/
+/backend/coverage.out

@@ -1,38 +1,58 @@
 openapi: 3.1.0
 info:
   title: Firewood API
-  version: 0.2.0
+  version: 0.9.0
   description: |
-    Черновик контракта по backend/README.md. Реализация API пока отсутствует.
+    API магазина Firewood на Go и PostgreSQL. Локальное окружение запускается через Docker Compose.
+    Операции с x-msw-only доступны только в браузерном режиме MSW.
 
-    Принятые для черновика решения:
+    - Для JSON-запросов требуется Content-Type: application/json. Лимит тела — 1 MiB.
+      Сервер отклоняет неизвестные поля. Для изменяющих запросов и WebSocket заголовок Origin,
+      если он передан, должен соответствовать одному из ALLOWED_ORIGINS.
     - Все денежные значения — целые числа в копейках, валюта RUB.
-    - Один товар относится к одной категории; quantity — целое число продаваемых единиц товара.
-      Единицу продажи (упаковка, кубометр и т. п.) ещё нужно определить в бизнес-модели.
+    - Язык текстовых данных выбирается необязательным заголовком Accept-Language.
+      Поддерживаются ru и en, включая региональные варианты и приоритеты q.
+      Если заголовок отсутствует или подходящего языка нет, используется ru.
+      Content-Language сообщает выбранный язык, Vary: Accept-Language разделяет варианты ответа в кеше.
+      Для отсутствующего перевода каждого поля возвращается исходный текст; автоматического перевода нет.
+      id, цены, количества, связи и изображения от языка не зависят.
+    - При создании сущности введённый текст становится исходным и версией выбранного языка.
+      Админское обновление сохраняет текст выбранного языка, не заменяя версии других языков.
+      Общие поля (цена, категория, порядок изображений) обновляются для всех языков.
+    - Чек фиксирует доступные языковые версии названий товаров и пункта самовывоза при оформлении.
+      Получение чека на другом языке использует этот снимок, а не изменившийся каталог.
+      Имя, контакты и адрес доставки покупателя возвращаются как введены и не переводятся.
+    - Один товар относится к одной категории. quantity — целое число единиц этого товара.
     - Каталог доступен без авторизации. GET /api/v1/cart создаёт гостевую корзину и cookie,
       если клиент ещё не имеет гостевой сессии или Bearer-токена.
-    - Гостевая корзина хранится на сервере и определяется HttpOnly-cookie firewood_cart.
-      В production cookie должна иметь Secure и SameSite=Lax. Корзина пользователя хранится в БД.
+    - Корзины хранятся в PostgreSQL. Гостевая сессия действует 30 дней по cookie firewood_cart.
+      Сервер устанавливает HttpOnly и SameSite=Lax. Атрибут Secure задаётся через SECURE_COOKIES.
     - Регистрация и вход — по электронной почте и паролю. Почта приводится к нижнему регистру
       после удаления пробелов по краям; пароль передаётся без обрезки и нормализации.
       Регистрация создаёт customer и сразу выдаёт сессию. Вход не создаёт нового пользователя.
       При регистрации или входе гостевая корзина объединяется с пользовательской по product_id,
       количества суммируются. Роль admin не назначается через публичное API.
-    - В production учётные данные передаются только по HTTPS. Пароль не возвращается в ответах,
-      не включается в URL или логи; проверка пароля и прав выполняется сервером.
-      Сервер хранит стойкий хеш пароля с индивидуальной солью, а не открытый пароль.
+    - В production используйте HTTPS. Сервер хранит хеш пароля Argon2id с индивидуальной солью.
+      Лимит для каждого адреса почты — пять попыток регистрации и пять попыток входа в минуту.
+      Bearer-токен Firewood действует 24 часа или до выхода из текущей сессии.
+    - Вход через Яндекс и VK использует start → переход к провайдеру → callback → exchange.
+      Go-сервер обменивает код через PKCE S256 и идентифицирует пользователя по паре provider + subject.
+      Совпадение почты не объединяет аккаунты автоматически. Клиент получает только сессию Firewood.
+      В режиме MSW вход и сессия магазина моделируются отдельно от Go-сервера.
     - Админские операции требуют Bearer-токен и роль admin.
     - Оформление создаёт внутренний чек-заявку, фиксирует позиции и контакты и очищает корзину.
       Контакты — имя, электронная почта и необязательный Telegram.
-      Онлайн-оплата, стоимость доставки и управление статусами заказа в этот черновик не входят.
-      total_price — только стоимость товаров. Чек не является фискальным документом.
-    - Передачу чека отдельному сервису следует организовать через надёжную внутреннюю очередь/outbox.
-      Протокол этого сервиса не входит в публичное API.
-    - Изображения загружает администратор; файлы хранятся в S3, API возвращает публичный URL.
-      storage_key и учётные данные S3 не входят в ответы. Размеры изображения не обязательны.
-    - Сроки жизни сессий, rate limit и правила объединения корзин нужно согласовать при реализации.
+      Сервер рассчитывает доставку по точке на карте. total_price — только стоимость товаров.
+      При известном тарифе total_with_delivery включает доставку. Онлайн-оплата и управление статусами
+      заказа не входят в API. Чек служит внутренней заявкой.
+    - Сервер записывает события в outbox в одной транзакции с изменением данных.
+      Отдельный обработчик отправляет чеки по SMTP, удаляет файлы из S3 и публикует изменения каталога
+      через PostgreSQL NOTIFY. При сбоях обработка повторяется, возможна повторная доставка.
+    - Администратор загружает изображения и задаёт их порядок для каждого товара.
+      Один файл можно привязать к нескольким товарам. Файлы хранятся в S3, API возвращает публичный URL.
+      storage_key и учётные данные S3 не входят в ответы.
 servers:
-  - url: http://localhost:8080
+  - url: http://127.0.0.1:8080
     description: Локальная разработка
 tags:
   - name: Catalog
@@ -42,21 +62,102 @@ tags:
   - name: Checkout
     description: Оформление внутреннего чека
   - name: Auth
-    description: Регистрация по электронной почте и паролю, вход и сессии
+    description: Регистрация, вход по паролю или через провайдера и сессии
   - name: PickupLocations
     description: Адреса самовывоза
   - name: Admin
     description: Управление ассортиментом, изображениями и адресами самовывоза
+  - name: Health
+    description: Проверки состояния API
 paths:
+  /health:
+    get:
+      tags: [Health]
+      summary: Проверить доступность API
+      operationId: health
+      responses:
+        '200':
+          description: Процесс API отвечает
+  /ready:
+    get:
+      tags: [Health]
+      summary: Проверить подключение к PostgreSQL
+      operationId: ready
+      responses:
+        '200':
+          description: База данных доступна
+        '503':
+          description: Нет ответа от базы данных
+  /api/v1/ws/catalog:
+    get:
+      tags: [Catalog]
+      summary: Подписаться на изменения каталога через WebSocket
+      operationId: watchCatalog
+      description: |
+        После обновления каталога подключённые клиенты получают сообщение {"type":"catalog.changed"}.
+        Клиент повторно загружает актуальные данные через HTTP.
+      responses:
+        '101':
+          description: Сервер переключил соединение на WebSocket
+        '400':
+          description: Некорректный запрос на установку WebSocket-соединения
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '426':
+          description: Требуется переключение HTTP-соединения на WebSocket
+  /api/v1/media/{id}:
+    get:
+      tags: [Catalog]
+      summary: Получить изображение товара
+      operationId: getImage
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            $ref: '#/components/schemas/UUID'
+      responses:
+        '200':
+          description: Содержимое файла из S3
+          headers:
+            Content-Length:
+              description: Размер файла в байтах
+              schema:
+                type: integer
+                format: int64
+            Cache-Control:
+              schema:
+                type: string
+                const: public, max-age=3600
+          content:
+            image/jpeg:
+              schema: {type: string, format: binary}
+            image/png:
+              schema: {type: string, format: binary}
+            image/webp:
+              schema: {type: string, format: binary}
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '500':
+          $ref: '#/components/responses/InternalError'
   /api/v1/categories:
     get:
       tags:
         - Catalog
       summary: Получить все категории дров
       operationId: getCategories
+      parameters:
+        - $ref: '#/components/parameters/AcceptLanguage'
       responses:
         '200':
           description: Список категорий; пустой список возвращается как []
+          headers:
+            Content-Language:
+              $ref: '#/components/headers/ContentLanguage'
+            Vary:
+              $ref: '#/components/headers/VaryAcceptLanguage'
           content:
             application/json:
               schema:
@@ -73,9 +174,16 @@ paths:
         - Catalog
       summary: Получить категорию
       operationId: getCategory
+      parameters:
+        - $ref: '#/components/parameters/AcceptLanguage'
       responses:
         '200':
           description: Категория найдена
+          headers:
+            Content-Language:
+              $ref: '#/components/headers/ContentLanguage'
+            Vary:
+              $ref: '#/components/headers/VaryAcceptLanguage'
           content:
             application/json:
               schema:
@@ -90,19 +198,26 @@ paths:
     get:
       tags:
         - Catalog
-      summary: Получить товары с возможностью фильтрации по категории
+      summary: Найти товары с возможностью фильтрации по категории
       operationId: getProducts
       parameters:
+        - $ref: '#/components/parameters/AcceptLanguage'
         - name: category_id
           in: query
           schema:
             $ref: '#/components/schemas/UUID'
           description: Без фильтра возвращаются товары всех категорий
+        - $ref: '#/components/parameters/SearchQuery'
         - $ref: '#/components/parameters/Limit'
         - $ref: '#/components/parameters/Offset'
       responses:
         '200':
           description: Страница товаров; сортировка по id по возрастанию
+          headers:
+            Content-Language:
+              $ref: '#/components/headers/ContentLanguage'
+            Vary:
+              $ref: '#/components/headers/VaryAcceptLanguage'
           content:
             application/json:
               schema:
@@ -119,9 +234,16 @@ paths:
         - Catalog
       summary: Получить товар
       operationId: getProduct
+      parameters:
+        - $ref: '#/components/parameters/AcceptLanguage'
       responses:
         '200':
           description: Товар найден
+          headers:
+            Content-Language:
+              $ref: '#/components/headers/ContentLanguage'
+            Vary:
+              $ref: '#/components/headers/VaryAcceptLanguage'
           content:
             application/json:
               schema:
@@ -138,9 +260,16 @@ paths:
         - PickupLocations
       summary: Получить адреса самовывоза
       operationId: getPickupLocations
+      parameters:
+        - $ref: '#/components/parameters/AcceptLanguage'
       responses:
         '200':
           description: Адреса для выбора при оформлении чека
+          headers:
+            Content-Language:
+              $ref: '#/components/headers/ContentLanguage'
+            Vary:
+              $ref: '#/components/headers/VaryAcceptLanguage'
           content:
             application/json:
               schema:
@@ -149,12 +278,72 @@ paths:
                   $ref: '#/components/schemas/PickupLocation'
         '500':
           $ref: '#/components/responses/InternalError'
+  /api/v1/delivery-zones:
+    get:
+      tags:
+        - Catalog
+      summary: Получить зоны доставки в порядке приоритета
+      operationId: getDeliveryZones
+      responses:
+        '200':
+          $ref: '#/components/responses/DeliveryZonesResponse'
+        '500':
+          $ref: '#/components/responses/InternalError'
+  /api/v1/delivery-zones/quote:
+    post:
+      tags:
+        - Catalog
+      summary: Определить зону и тариф по точке доставки
+      operationId: getDeliveryQuote
+      description: |
+        Первая подходящая зона в порядке списка имеет приоритет, в том числе на общей границе.
+        При отсутствии подходящей зоны сервер вернёт zone со значением null.
+        Координаты передаются в теле запроса. Для расчёта не требуется корзина или авторизация.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [point]
+              properties:
+                point:
+                  $ref: '#/components/schemas/DeliveryPoint'
+            example:
+              point: [60.218955, 30.283807]
+      responses:
+        '200':
+          description: Тариф для указанной точки
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [zone]
+                properties:
+                  zone:
+                    oneOf:
+                      - $ref: '#/components/schemas/DeliveryTariff'
+                      - type: 'null'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '413':
+          $ref: '#/components/responses/JsonTooLarge'
+        '415':
+          $ref: '#/components/responses/JsonRequired'
+        '500':
+          $ref: '#/components/responses/InternalError'
   /api/v1/cart:
     get:
       tags:
         - Cart
       summary: Получить или создать свою корзину
       operationId: getCart
+      parameters:
+        - $ref: '#/components/parameters/AcceptLanguage'
       description: |
         При наличии Bearer-токена возвращает корзину пользователя, иначе — корзину по cookie.
         Если нет обоих, создаёт пустую гостевую корзину и устанавливает cookie.
@@ -170,10 +359,14 @@ paths:
         '200':
           description: Текущее содержимое корзины
           headers:
+            Content-Language:
+              $ref: '#/components/headers/ContentLanguage'
+            Vary:
+              $ref: '#/components/headers/VaryAcceptLanguage'
             Set-Cookie:
               description: |
-                Только для новой гостевой сессии; в production добавляется Secure.
-                Срок жизни настраивается сервером; persistent cookie позволяет пережить перезапуск браузера.
+                Для новой гостевой сессии устанавливается cookie на 30 дней.
+                При SECURE_COOKIES=true добавляется Secure.
               schema:
                 type: string
               example: firewood_cart=opaque-session-token; Path=/api/v1; HttpOnly; SameSite=Lax; Max-Age=2592000
@@ -193,6 +386,8 @@ paths:
         - Cart
       summary: Добавить товар или установить его количество
       operationId: setCartItem
+      parameters:
+        - $ref: '#/components/parameters/AcceptLanguage'
       description: |
         quantity заменяет количество, а не прибавляется к нему. Стоимость вычисляется сервером.
         Для удаления используется DELETE. Перед первым изменением гостевой корзины вызовите GET /cart.
@@ -212,8 +407,14 @@ paths:
           $ref: '#/components/responses/BadRequest'
         '401':
           $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
         '404':
           $ref: '#/components/responses/NotFound'
+        '413':
+          $ref: '#/components/responses/JsonTooLarge'
+        '415':
+          $ref: '#/components/responses/JsonRequired'
         '500':
           $ref: '#/components/responses/InternalError'
     delete:
@@ -221,6 +422,8 @@ paths:
         - Cart
       summary: Удалить товар из своей корзины
       operationId: deleteCartItem
+      parameters:
+        - $ref: '#/components/parameters/AcceptLanguage'
       description: Если позиции уже нет, возвращает текущую корзину без ошибки.
       security:
         - BearerAuth: []
@@ -232,6 +435,8 @@ paths:
           $ref: '#/components/responses/BadRequest'
         '401':
           $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
         '500':
           $ref: '#/components/responses/InternalError'
   /api/v1/auth/register:
@@ -272,6 +477,8 @@ paths:
                 $ref: '#/components/schemas/AuthSession'
         '400':
           $ref: '#/components/responses/BadRequest'
+        '403':
+          $ref: '#/components/responses/Forbidden'
         '409':
           description: Почта уже зарегистрирована
           content:
@@ -283,6 +490,10 @@ paths:
                 title: Почта уже используется
                 status: 409
                 code: email_already_exists
+        '413':
+          $ref: '#/components/responses/JsonTooLarge'
+        '415':
+          $ref: '#/components/responses/JsonRequired'
         '429':
           $ref: '#/components/responses/TooManyRequests'
         '500':
@@ -321,6 +532,8 @@ paths:
                 const: no-store
         '400':
           $ref: '#/components/responses/BadRequest'
+        '403':
+          $ref: '#/components/responses/Forbidden'
         '401':
           description: Неверная почта или пароль
           content:
@@ -332,6 +545,10 @@ paths:
                 title: Неверная почта или пароль
                 status: 401
                 code: invalid_credentials
+        '413':
+          $ref: '#/components/responses/JsonTooLarge'
+        '415':
+          $ref: '#/components/responses/JsonRequired'
         '429':
           $ref: '#/components/responses/TooManyRequests'
         '500':
@@ -339,6 +556,181 @@ paths:
       security:
         - GuestCart: []
         - {}
+  /api/v1/auth/oauth/{provider}/start:
+    parameters:
+      - $ref: '#/components/parameters/OAuthProvider'
+    post:
+      tags:
+        - Auth
+      summary: Начать вход через провайдера
+      operationId: startOAuth
+      description: |
+        Создаёт случайный state и попытку входа на 10 минут. Клиент сохраняет state,
+        provider, redirect_uri и expires_at в sessionStorage и открывает authorization_url.
+        Допустим только адрес /auth/callback/{provider} на одном из ALLOWED_ORIGINS.
+        Сервер привязывает попытку к браузеру через cookie firewood_oauth и хранит code_verifier
+        для PKCE S256. Лимит составляет 60 попыток в минуту с одного IP-адреса.
+        Для входа требуется настроенный YANDEX_CLIENT_ID или VK_CLIENT_ID.
+        В режиме MSW по умолчанию открывается локальный экран подтверждения.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/OAuthStartRequest'
+      responses:
+        '200':
+          description: Попытка входа создана
+          headers:
+            Set-Cookie:
+              description: Одноразовая привязка попытки к браузеру на 10 минут
+              schema:
+                type: string
+              example: firewood_oauth=opaque-value; Path=/api/v1/auth/oauth; HttpOnly; SameSite=Lax; Max-Age=600
+            Cache-Control:
+              schema:
+                type: string
+                const: no-store
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/OAuthStart'
+        '400':
+          description: Неверный провайдер (invalid_provider), адрес возврата (invalid_redirect_uri) или тело запроса
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '413':
+          $ref: '#/components/responses/JsonTooLarge'
+        '415':
+          $ref: '#/components/responses/JsonRequired'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '503':
+          description: Провайдер не настроен (oauth_not_configured)
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+  /api/v1/auth/oauth/{provider}/exchange:
+    parameters:
+      - $ref: '#/components/parameters/OAuthProvider'
+    post:
+      tags:
+        - Auth
+      summary: Обменять код провайдера на сессию Firewood
+      operationId: exchangeOAuth
+      description: |
+        Callback /auth/callback/{provider} получает query code и state либо error=access_denied.
+        Клиент сверяет state и provider с сохранённой попыткой и удаляет параметры из URL.
+        При отказе провайдера обмен не вызывается. Для VK клиент также передаёт device_id из callback.
+        Сервер проверяет state, срок, redirect_uri, провайдера и cookie firewood_oauth.
+        Попытка погашается до отправки кода провайдеру. Если обмен не удался, начните вход заново.
+        Сервер получает профиль у провайдера и возвращает только токен и пользователя Firewood.
+        В режиме MSW cookie firewood_oauth и device_id не требуются.
+        Повторный вход через того же провайдера возвращает того же пользователя.
+        Новый аккаунт получает customer; совпадение email с другим аккаунтом возвращает 409.
+        Гостевая корзина объединяется с пользовательской как при обычном входе.
+      security:
+        - OAuthAttempt: []
+        - OAuthAttempt: []
+          GuestCart: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/OAuthExchangeRequest'
+      responses:
+        '200':
+          description: Пользователь авторизован; Cache-Control no-store
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AuthSession'
+        '400':
+          description: |
+            Неверный запрос, invalid_provider, invalid_redirect_uri, invalid_oauth_code или invalid_oauth_state.
+            Последний код также возвращается при несовпадении cookie или повторном использовании попытки.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '401':
+          description: Срок попытки входа истёк, code oauth_expired
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '409':
+          description: Почта уже занята другим аккаунтом (provider_email_conflict)
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '413':
+          $ref: '#/components/responses/JsonTooLarge'
+        '415':
+          $ref: '#/components/responses/JsonRequired'
+        '422':
+          description: В профиле провайдера нет корректной почты (provider_email_missing)
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '502':
+          description: Провайдер недоступен или вернул некорректный ответ (oauth_provider_unavailable)
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+  /api/v1/auth/mock/oauth/{provider}/authorize:
+    parameters:
+      - $ref: '#/components/parameters/OAuthProvider'
+    post:
+      tags:
+        - Auth
+      summary: Подтвердить или отменить тестовый вход в MSW
+      x-msw-only: true
+      operationId: authorizeMockProvider
+      description: |
+        Только MSW: имитирует решение пользователя на стороне провайдера.
+        На Go-сервере такой операции нет.
+        approved=true создаёт одноразовый тестовый code и возвращает callback с code/state.
+        approved=false отзывает попытку и возвращает callback с error=access_denied/state.
+        Тестовые аккаунты: yandex.demo@firewood.test и vk.demo@firewood.test, всегда customer.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/MockOAuthAuthorizeRequest'
+      responses:
+        '200':
+          description: Адрес возврата в приложение; Cache-Control no-store
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/OAuthRedirect'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          description: Срок попытки входа истёк, code oauth_expired
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '500':
+          $ref: '#/components/responses/InternalError'
   /api/v1/auth/me:
     get:
       tags:
@@ -372,6 +764,8 @@ paths:
           description: Сессия завершена
         '401':
           $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
         '500':
           $ref: '#/components/responses/InternalError'
   /api/v1/receipts:
@@ -385,15 +779,22 @@ paths:
         Состав и цены берутся из серверной корзины. Авторизация аккаунта не обязательна:
         гостевой клиент передаёт cookie своей корзины.
         Сервер заново проверяет доступность товаров, пункт самовывоза и expected_total_price.
+        С полем delivery.point сервер определяет зону и проверяет delivery.expected_price в копейках.
+        Изменение тарифа, включая переход между фиксированной ценой и договорной, даёт 409 delivery_price_changed.
+        Без координат доставка согласуется отдельно. Сервер не геокодирует текст адреса.
         Пустая корзина, удалённый товар/пункт или изменившаяся сумма — 409.
-        При ошибке корзина не очищается. Снимок чека, очистка корзины и событие для отправки
-        фиксируются атомарно. Повтор с тем же Idempotency-Key и телом возвращает исходный чек,
+        При ошибке корзина не очищается. Снимок чека, очистка корзины и событие receipt.created
+        в outbox фиксируются атомарно. Ответ 201 подтверждает оформление, письмо отправляется позже.
+        Повтор с тем же Idempotency-Key и телом возвращает исходный чек,
         даже после очистки корзины; другое тело с тем же ключом — 409.
-        Идемпотентность изолирована по владельцу и хранится не менее 24 часов.
+        Ключ уникален в пределах корзины и хранится вместе с чеком.
+        Accept-Language не входит в идентичность запроса: повтор возвращает тот же чек
+        на выбранном языке из сохранённых при оформлении языковых версий.
       security:
         - BearerAuth: []
         - GuestCart: []
       parameters:
+        - $ref: '#/components/parameters/AcceptLanguage'
         - $ref: '#/components/parameters/IdempotencyKey'
       requestBody:
         required: true
@@ -412,6 +813,18 @@ paths:
                     type: delivery
                     address: Адрес покупателя
                   expected_total_price: 125000
+              deliveryWithPoint:
+                summary: Доставка с подтверждённым тарифом 1 250,50 ₽
+                value:
+                  customer:
+                    name: Покупатель
+                    email: buyer@example.com
+                  delivery:
+                    type: delivery
+                    address: Адрес покупателя
+                    point: [60.22, 30.28]
+                    expected_price: 125050
+                  expected_total_price: 420000
               pickup:
                 summary: Самовывоз
                 value:
@@ -424,7 +837,12 @@ paths:
                   expected_total_price: 125000
       responses:
         '201':
-          description: Чек оформлен; повтор идемпотентного запроса возвращает тот же ответ
+          description: Чек оформлен; повтор идемпотентного запроса возвращает тот же чек на выбранном языке
+          headers:
+            Content-Language:
+              $ref: '#/components/headers/ContentLanguage'
+            Vary:
+              $ref: '#/components/headers/VaryAcceptLanguage'
           content:
             application/json:
               schema:
@@ -433,8 +851,14 @@ paths:
           $ref: '#/components/responses/BadRequest'
         '401':
           $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
         '409':
           $ref: '#/components/responses/Conflict'
+        '413':
+          $ref: '#/components/responses/JsonTooLarge'
+        '415':
+          $ref: '#/components/responses/JsonRequired'
         '500':
           $ref: '#/components/responses/InternalError'
   /api/v1/receipts/{receipt_id}:
@@ -445,16 +869,25 @@ paths:
         - Checkout
       summary: Получить свой чек
       operationId: getReceipt
+      parameters:
+        - $ref: '#/components/parameters/AcceptLanguage'
       description: |
         Доступен только создавшему чек пользователю или гостевой сессии. Для чужого чека — 404.
         UUID сам по себе не даёт доступа к контактам. Гостевые чеки не переносятся при входе;
         после отзыва/истечения гостевой сессии через это API они недоступны.
+        Языковые версии названий товаров и пункта самовывоза берутся из снимка при оформлении.
+        Более поздние изменения или удаление товаров и пунктов не меняют чек.
       security:
         - BearerAuth: []
         - GuestCart: []
       responses:
         '200':
           description: Неизменяемый снимок оформленного чека
+          headers:
+            Content-Language:
+              $ref: '#/components/headers/ContentLanguage'
+            Vary:
+              $ref: '#/components/headers/VaryAcceptLanguage'
           content:
             application/json:
               schema:
@@ -473,7 +906,9 @@ paths:
         - Admin
       summary: Создать категорию
       operationId: createCategory
-      description: Требуется роль admin. Все image_ids должны указывать на загруженные изображения.
+      parameters:
+        - $ref: '#/components/parameters/AcceptLanguage'
+      description: Требуется роль admin.
       security:
         - BearerAuth: []
       requestBody:
@@ -491,6 +926,10 @@ paths:
           $ref: '#/components/responses/Unauthorized'
         '403':
           $ref: '#/components/responses/Forbidden'
+        '413':
+          $ref: '#/components/responses/JsonTooLarge'
+        '415':
+          $ref: '#/components/responses/JsonRequired'
         '500':
           $ref: '#/components/responses/InternalError'
   /api/v1/admin/categories/{category_id}:
@@ -499,9 +938,11 @@ paths:
     put:
       tags:
         - Admin
-      summary: Полностью обновить категорию
+      summary: Обновить категорию
       operationId: replaceCategory
-      description: Требуется роль admin. Порядок image_ids задаёт порядок изображений.
+      parameters:
+        - $ref: '#/components/parameters/AcceptLanguage'
+      description: Требуется роль admin.
       security:
         - BearerAuth: []
       requestBody:
@@ -521,6 +962,10 @@ paths:
           $ref: '#/components/responses/Forbidden'
         '404':
           $ref: '#/components/responses/NotFound'
+        '413':
+          $ref: '#/components/responses/JsonTooLarge'
+        '415':
+          $ref: '#/components/responses/JsonRequired'
         '500':
           $ref: '#/components/responses/InternalError'
     delete:
@@ -528,7 +973,7 @@ paths:
         - Admin
       summary: Удалить категорию
       operationId: deleteCategory
-      description: Требуется роль admin. Категория с существующими товарами не удаляется — 409. Файлы изображений не удаляются.
+      description: Требуется роль admin. Если в категории есть товары, сервер возвращает 409.
       security:
         - BearerAuth: []
       responses:
@@ -552,7 +997,11 @@ paths:
         - Admin
       summary: Создать товар
       operationId: createProduct
-      description: Требуется роль admin. category_id должен указывать на существующую категорию.
+      parameters:
+        - $ref: '#/components/parameters/AcceptLanguage'
+      description: |
+        Требуется роль admin. category_id должен указывать на существующую категорию.
+        Все ID в image_ids должны ссылаться на загруженные изображения.
       security:
         - BearerAuth: []
       requestBody:
@@ -570,6 +1019,10 @@ paths:
           $ref: '#/components/responses/Unauthorized'
         '403':
           $ref: '#/components/responses/Forbidden'
+        '413':
+          $ref: '#/components/responses/JsonTooLarge'
+        '415':
+          $ref: '#/components/responses/JsonRequired'
         '500':
           $ref: '#/components/responses/InternalError'
   /api/v1/admin/products/{product_id}:
@@ -578,9 +1031,13 @@ paths:
     put:
       tags:
         - Admin
-      summary: Полностью обновить товар
+      summary: Обновить товар
       operationId: replaceProduct
-      description: Требуется роль admin. Новая цена не меняет ранее оформленные чеки.
+      parameters:
+        - $ref: '#/components/parameters/AcceptLanguage'
+      description: |
+        Требуется роль admin. Массив image_ids полностью заменяет галерею товара и задаёт порядок фотографий.
+        Новая цена не меняет ранее оформленные чеки.
       security:
         - BearerAuth: []
       requestBody:
@@ -600,6 +1057,10 @@ paths:
           $ref: '#/components/responses/Forbidden'
         '404':
           $ref: '#/components/responses/NotFound'
+        '413':
+          $ref: '#/components/responses/JsonTooLarge'
+        '415':
+          $ref: '#/components/responses/JsonRequired'
         '500':
           $ref: '#/components/responses/InternalError'
     delete:
@@ -607,8 +1068,9 @@ paths:
         - Admin
       summary: Удалить товар
       operationId: deleteProduct
-      description: Требуется роль admin. Товар удаляется из каталога. В корзинах он становится недоступным и блокирует оформление;
-        чеки сохраняются.
+      description: |
+        Требуется роль admin. Товар удаляется из каталога. В корзинах он становится недоступным и блокирует оформление.
+        Чеки и файлы изображений сохраняются.
       security:
         - BearerAuth: []
       responses:
@@ -630,6 +1092,8 @@ paths:
         - Admin
       summary: Создать адрес самовывоза
       operationId: createPickupLocation
+      parameters:
+        - $ref: '#/components/parameters/AcceptLanguage'
       description: 'Требуется роль admin. '
       security:
         - BearerAuth: []
@@ -648,6 +1112,10 @@ paths:
           $ref: '#/components/responses/Unauthorized'
         '403':
           $ref: '#/components/responses/Forbidden'
+        '413':
+          $ref: '#/components/responses/JsonTooLarge'
+        '415':
+          $ref: '#/components/responses/JsonRequired'
         '500':
           $ref: '#/components/responses/InternalError'
   /api/v1/admin/pickup-locations/{pickup_location_id}:
@@ -656,8 +1124,10 @@ paths:
     put:
       tags:
         - Admin
-      summary: Полностью обновить адрес самовывоза
+      summary: Обновить адрес самовывоза
       operationId: replacePickupLocation
+      parameters:
+        - $ref: '#/components/parameters/AcceptLanguage'
       description: Требуется роль admin. Ранее оформленные чеки сохраняют прежний адрес.
       security:
         - BearerAuth: []
@@ -678,6 +1148,10 @@ paths:
           $ref: '#/components/responses/Forbidden'
         '404':
           $ref: '#/components/responses/NotFound'
+        '413':
+          $ref: '#/components/responses/JsonTooLarge'
+        '415':
+          $ref: '#/components/responses/JsonRequired'
         '500':
           $ref: '#/components/responses/InternalError'
     delete:
@@ -701,16 +1175,49 @@ paths:
           $ref: '#/components/responses/NotFound'
         '500':
           $ref: '#/components/responses/InternalError'
+  /api/v1/admin/delivery-zones:
+    put:
+      tags:
+        - Admin
+      summary: Заменить зоны доставки, их тарифы и порядок
+      operationId: replaceDeliveryZones
+      description: Требуется роль admin. После сохранения сервер публикует событие catalog.changed.
+      security:
+        - BearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/DeliveryZones'
+      responses:
+        '200':
+          $ref: '#/components/responses/DeliveryZonesResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '413':
+          $ref: '#/components/responses/JsonTooLarge'
+        '415':
+          $ref: '#/components/responses/JsonRequired'
+        '500':
+          $ref: '#/components/responses/InternalError'
   /api/v1/admin/images:
     post:
       tags:
         - Admin
-      summary: Загрузить изображение категории
+      summary: Загрузить изображение товара
       operationId: uploadImage
       description: |
         Требуется роль admin. Сервер проверяет фактический формат и сохраняет файл в S3.
-        Предложенные ограничения: JPEG, PNG или WebP, максимум 10 MiB; SVG не допускается.
-        Полученный id используется в CategoryInput.image_ids.
+        В multipart/form-data передайте ровно одно поле file с именем файла.
+        Поддерживаются JPEG, PNG и WebP. Content-Type части должен соответствовать содержимому.
+        Размер файла до 10 MiB (10 485 760 байт), разрешение до 25 000 000 пикселей включительно.
+        На всё тело multipart вместе с файлом отводится 10 MiB + 64 KiB.
+        Полученный id используется в ProductInput.image_ids.
       security:
         - BearerAuth: []
       requestBody:
@@ -756,12 +1263,12 @@ paths:
         - Admin
       summary: Удалить неиспользуемое изображение
       operationId: deleteImage
-      description: Требуется роль admin. Если изображение используется категорией, возвращает 409.
+      description: Требуется роль admin. Если изображение привязано хотя бы к одному товару, сервер возвращает 409.
       security:
         - BearerAuth: []
       responses:
         '204':
-          description: Изображение удалено; сервер также обеспечивает удаление файла из S3
+          description: Запись удалена, удаление файла из S3 поставлено в outbox
         '400':
           $ref: '#/components/responses/BadRequest'
         '401':
@@ -780,10 +1287,15 @@ components:
       type: http
       scheme: bearer
       description: |
-        Токен из POST /api/v1/auth/register или POST /api/v1/auth/login.
+        Токен Firewood из ответа register, login или exchangeOAuth действует 24 часа или до выхода.
         Если одновременно переданы токен и cookie, приоритет у токена.
         Невалидный токен не допускает переключения на гостевую сессию.
         Для /admin/* дополнительно проверяется роль admin; обычный пользователь получает 403.
+    OAuthAttempt:
+      type: apiKey
+      in: cookie
+      name: firewood_oauth
+      description: Одноразовая HttpOnly-cookie из startOAuth. В браузере передавайте запросы с credentials.
     GuestCart:
       type: apiKey
       in: cookie
@@ -791,7 +1303,48 @@ components:
       description: |
         Непрозрачный токен гостевой сессии из GET /api/v1/cart. Не даёт прав пользователя или администратора.
         Для изменяющих запросов с cookie сервер проверяет Origin; для браузерного клиента требуется credentials.
+  headers:
+    ContentLanguage:
+      description: Выбранный язык текстовых данных; отдельные поля без перевода могут содержать исходный текст
+      schema:
+        type: string
+        enum: [ru, en]
+    VaryAcceptLanguage:
+      description: Ответ зависит от Accept-Language; кеш должен различать языковые варианты
+      schema:
+        type: string
+      example: Accept-Language
   parameters:
+    AcceptLanguage:
+      name: Accept-Language
+      in: header
+      required: false
+      description: |
+        Предпочтительный язык текстовых данных. Поддерживаются ru и en; региональные варианты
+        (например en-US) сопоставляются с основным языком. При нескольких языках учитывается q;
+        при равном приоритете используется порядок в заголовке. Диапазоны с q=0 не выбираются.
+        Без заголовка или без поддерживаемого варианта используется ru.
+        Для отсутствующего перевода каждого поля возвращается исходный текст.
+        В админских POST/PUT язык выбирает сохраняемую версию текстовых полей;
+        другие языковые версии не заменяются. Общие поля сущности от языка не зависят.
+      schema:
+        type: string
+        default: ru
+      examples:
+        russian:
+          value: ru
+        english:
+          value: en
+        regional:
+          value: en-US
+        preferences:
+          value: en-US,en;q=0.9,ru;q=0.8
+    OAuthProvider:
+      name: provider
+      in: path
+      required: true
+      schema:
+        $ref: '#/components/schemas/OAuthProvider'
     CategoryId:
       name: category_id
       in: path
@@ -822,6 +1375,18 @@ components:
       required: true
       schema:
         $ref: '#/components/schemas/UUID'
+    SearchQuery:
+      name: q
+      in: query
+      required: false
+      description: |
+        Подстрока в названии или описании на языке Accept-Language, без учёта регистра.
+        Пробелы по краям удаляются; пустая строка не ограничивает выборку.
+        Для отсутствующего перевода поиск использует исходный текст поля.
+        Поиск и фильтр категории применяются вместе, до подсчёта total и пагинации.
+      schema:
+        type: string
+        maxLength: 200
     Limit:
       name: limit
       in: query
@@ -869,9 +1434,9 @@ components:
         url:
           type: string
           format: uri
-          description: Публичный URL, формируется сервером из внутреннего ключа S3
+          description: Публичный URL по ID изображения на основе PUBLIC_URL
           examples:
-            - https://cdn.example.com/firewood/images/birch.webp
+            - http://127.0.0.1:8080/api/v1/media/550e8400-e29b-41d4-a716-446655440000
     Category:
       type: object
       additionalProperties: false
@@ -879,7 +1444,6 @@ components:
         - id
         - title
         - description
-        - images
       properties:
         id:
           $ref: '#/components/schemas/UUID'
@@ -889,19 +1453,12 @@ components:
         description:
           type: string
           description: Полное описание, допускает несколько абзацев
-        images:
-          type: array
-          uniqueItems: true
-          description: В порядке отображения, без повторяющихся id
-          items:
-            $ref: '#/components/schemas/Image'
     CategoryInput:
       type: object
       additionalProperties: false
       required:
         - title
         - description
-        - image_ids
       properties:
         title:
           type: string
@@ -909,12 +1466,6 @@ components:
         description:
           type: string
           description: Полное описание, допускает несколько абзацев
-        image_ids:
-          type: array
-          uniqueItems: true
-          description: ID загруженных изображений в порядке отображения; [] убирает все изображения
-          items:
-            $ref: '#/components/schemas/UUID'
     Product:
       type: object
       additionalProperties: false
@@ -924,6 +1475,7 @@ components:
         - title
         - description
         - price
+        - images
       properties:
         id:
           $ref: '#/components/schemas/UUID'
@@ -936,6 +1488,12 @@ components:
           type: string
         price:
           $ref: '#/components/schemas/Money'
+        images:
+          type: array
+          uniqueItems: true
+          description: Изображения товара в порядке показа, без повторяющихся id. Первое служит обложкой в каталоге.
+          items:
+            $ref: '#/components/schemas/Image'
     ProductInput:
       type: object
       additionalProperties: false
@@ -944,6 +1502,7 @@ components:
         - title
         - description
         - price
+        - image_ids
       properties:
         category_id:
           $ref: '#/components/schemas/UUID'
@@ -954,6 +1513,12 @@ components:
           type: string
         price:
           $ref: '#/components/schemas/Money'
+        image_ids:
+          type: array
+          uniqueItems: true
+          description: ID загруженных изображений в порядке показа. Пустой массив оставляет товар без фотографий.
+          items:
+            $ref: '#/components/schemas/UUID'
     ProductPage:
       type: object
       additionalProperties: false
@@ -1007,6 +1572,88 @@ components:
         address:
           type: string
           minLength: 1
+    DeliveryZones:
+      type: object
+      additionalProperties: false
+      required: [zones]
+      properties:
+        zones:
+          description: |
+            Независимые зоны с уникальными идентификаторами. При совпадении нескольких зон, в том числе
+            на общей границе, используется первая в списке. Допустимы пересечения между разными зонами.
+            Пустой список отключает все зоны. Начальная карта содержит зоны в 30, 60 и 90 км от Агалатово.
+          type: array
+          maxItems: 50
+          items:
+            $ref: '#/components/schemas/DeliveryZone'
+    DeliveryPoint:
+      description: Координаты в градусах в порядке [широта, долгота].
+      type: array
+      minItems: 2
+      maxItems: 2
+      prefixItems:
+        - type: number
+          minimum: -90
+          maximum: 90
+        - type: number
+          minimum: -180
+          maximum: 180
+    DeliveryPrice:
+      description: Тариф в копейках. 0 означает бесплатную доставку, null — по договорённости.
+      type: [integer, 'null']
+      minimum: 0
+      maximum: 1000000000
+    DeliveryTariff:
+      type: object
+      additionalProperties: false
+      required: [id, name, color, price, description]
+      properties:
+        id:
+          $ref: '#/components/schemas/UUID'
+        name:
+          type: string
+          minLength: 1
+          maxLength: 80
+        color:
+          type: string
+          pattern: '^#[0-9a-fA-F]{6}$'
+        price:
+          $ref: '#/components/schemas/DeliveryPrice'
+        description:
+          type: string
+          maxLength: 250
+    DeliveryZone:
+      type: object
+      additionalProperties: false
+      required: [id, name, color, price, description, boundary]
+      properties:
+        id:
+          type: string
+          format: uuid
+          pattern: '^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$'
+        name:
+          type: string
+          minLength: 1
+          maxLength: 80
+          pattern: '\S'
+        color:
+          type: string
+          pattern: '^#[0-9a-fA-F]{6}$'
+        price:
+          $ref: '#/components/schemas/DeliveryPrice'
+        description:
+          type: string
+          maxLength: 250
+        boundary:
+          description: |
+            Многоугольник без самопересечений. Вершины записаны парами [широта, долгота] в градусах.
+            Граница замыкается автоматически. Первую вершину в конце не повторяйте.
+          type: array
+          minItems: 3
+          maxItems: 256
+          uniqueItems: true
+          items:
+            $ref: '#/components/schemas/DeliveryPoint'
     SetCartItemRequest:
       type: object
       additionalProperties: false
@@ -1128,6 +1775,85 @@ components:
           enum:
             - customer
             - admin
+    OAuthProvider:
+      type: string
+      enum:
+        - yandex
+        - vk
+    OAuthStartRequest:
+      type: object
+      additionalProperties: false
+      required:
+        - redirect_uri
+      properties:
+        redirect_uri:
+          type: string
+          format: uri
+          description: Разрешённый адрес /auth/callback/{provider} на origin приложения
+    OAuthStart:
+      type: object
+      additionalProperties: false
+      required:
+        - authorization_url
+        - state
+        - expires_at
+      properties:
+        authorization_url:
+          type: string
+          format: uri
+        state:
+          type: string
+          minLength: 1
+          description: Случайное значение для проверки возврата провайдера
+        expires_at:
+          type: string
+          format: date-time
+    OAuthExchangeRequest:
+      type: object
+      additionalProperties: false
+      required:
+        - code
+        - state
+        - redirect_uri
+      properties:
+        code:
+          type: string
+          minLength: 1
+          maxLength: 2048
+          description: Одноразовый код провайдера до 2048 байт
+        state:
+          type: string
+          minLength: 1
+        redirect_uri:
+          type: string
+          format: uri
+          description: Тот же адрес возврата, что в startOAuth
+        device_id:
+          type: string
+          minLength: 1
+          maxLength: 2048
+          description: Обязательный для VK параметр из callback до 2048 байт. Для Яндекса поле нужно опустить.
+    MockOAuthAuthorizeRequest:
+      type: object
+      additionalProperties: false
+      required:
+        - state
+        - approved
+      properties:
+        state:
+          type: string
+          minLength: 1
+        approved:
+          type: boolean
+    OAuthRedirect:
+      type: object
+      additionalProperties: false
+      required:
+        - redirect_url
+      properties:
+        redirect_url:
+          type: string
+          format: uri
     AuthSession:
       type: object
       additionalProperties: false
@@ -1170,6 +1896,8 @@ components:
     CourierDelivery:
       type: object
       additionalProperties: false
+      dependentRequired:
+        expected_price: [point]
       required:
         - type
         - address
@@ -1180,6 +1908,11 @@ components:
         address:
           type: string
           minLength: 1
+        point:
+          $ref: '#/components/schemas/DeliveryPoint'
+        expected_price:
+          $ref: '#/components/schemas/DeliveryPrice'
+          description: Цена из расчёта по точке. Отсутствие цены эквивалентно null. Для бесплатной доставки передайте 0.
     PickupDelivery:
       type: object
       additionalProperties: false
@@ -1252,17 +1985,38 @@ components:
         pickup_location:
           $ref: '#/components/schemas/PickupLocation'
           description: Снимок адреса самовывоза на момент оформления
+    ReceiptCourier:
+      type: object
+      additionalProperties: false
+      required: [type, address]
+      dependentRequired:
+        zone: [point]
+      properties:
+        type:
+          type: string
+          const: delivery
+        address:
+          type: string
+          minLength: 1
+        point:
+          $ref: '#/components/schemas/DeliveryPoint'
+        zone:
+          $ref: '#/components/schemas/DeliveryTariff'
+          description: Зона на момент заказа. Отсутствует за пределами зон и при доставке без координат.
     ReceiptDelivery:
       oneOf:
-        - $ref: '#/components/schemas/CourierDelivery'
+        - $ref: '#/components/schemas/ReceiptCourier'
         - $ref: '#/components/schemas/ReceiptPickup'
       discriminator:
         propertyName: type
         mapping:
-          delivery: '#/components/schemas/CourierDelivery'
+          delivery: '#/components/schemas/ReceiptCourier'
           pickup: '#/components/schemas/ReceiptPickup'
     Receipt:
       type: object
+      description: |
+        Снимок заказа. Тексты товаров и пункта самовывоза представлены на языке Accept-Language
+        из версий, сохранённых при оформлении; остальные поля не зависят от языка ответа.
       additionalProperties: false
       required:
         - id
@@ -1285,6 +2039,9 @@ components:
         total_price:
           $ref: '#/components/schemas/Money'
           description: Сумма subtotal позиций на момент оформления, без стоимости доставки
+        total_with_delivery:
+          $ref: '#/components/schemas/Money'
+          description: Сумма товаров и доставки для зоны с фиксированным тарифом, включая бесплатную доставку.
         customer:
           $ref: '#/components/schemas/CustomerContact'
         delivery:
@@ -1294,7 +2051,7 @@ components:
           format: date-time
     Problem:
       type: object
-      description: Problem Details (RFC 9457) с прикладным кодом и ошибками полей
+      description: Problem Details (RFC 9457) с прикладным кодом. В MSW возможны дополнительные сведения об ошибках.
       required:
         - type
         - title
@@ -1321,7 +2078,7 @@ components:
           type: string
           description: |
             Стабильный прикладной код, например validation_error, invalid_credentials, email_already_exists,
-            empty_cart, product_unavailable, pickup_location_unavailable, cart_price_changed,
+            empty_cart, product_unavailable, pickup_location_unavailable, cart_price_changed, delivery_price_changed,
             idempotency_conflict или resource_in_use.
         errors:
           type: array
@@ -1340,24 +2097,50 @@ components:
   responses:
     CategoryResponse:
       description: Категория сохранена
+      headers:
+        Content-Language:
+          $ref: '#/components/headers/ContentLanguage'
+        Vary:
+          $ref: '#/components/headers/VaryAcceptLanguage'
       content:
         application/json:
           schema:
             $ref: '#/components/schemas/Category'
     ProductResponse:
       description: Товар сохранён
+      headers:
+        Content-Language:
+          $ref: '#/components/headers/ContentLanguage'
+        Vary:
+          $ref: '#/components/headers/VaryAcceptLanguage'
       content:
         application/json:
           schema:
             $ref: '#/components/schemas/Product'
     PickupLocationResponse:
       description: Адрес самовывоза сохранён
+      headers:
+        Content-Language:
+          $ref: '#/components/headers/ContentLanguage'
+        Vary:
+          $ref: '#/components/headers/VaryAcceptLanguage'
       content:
         application/json:
           schema:
             $ref: '#/components/schemas/PickupLocation'
+    DeliveryZonesResponse:
+      description: Текущие зоны доставки в порядке приоритета
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/DeliveryZones'
     CartResponse:
       description: Корзина с пересчитанной стоимостью
+      headers:
+        Content-Language:
+          $ref: '#/components/headers/ContentLanguage'
+        Vary:
+          $ref: '#/components/headers/VaryAcceptLanguage'
       content:
         application/json:
           schema:
@@ -1370,12 +2153,9 @@ components:
             $ref: '#/components/schemas/Problem'
           example:
             type: about:blank
-            title: Некорректный запрос
+            title: Проверьте данные запроса.
             status: 400
             code: validation_error
-            errors:
-              - field: quantity
-                message: Количество должно быть целым числом не меньше 1
     Unauthorized:
       description: Нет действующей сессии или Bearer-токена; учётные данные недействительны
       content:
@@ -1383,7 +2163,7 @@ components:
           schema:
             $ref: '#/components/schemas/Problem'
     Forbidden:
-      description: Недостаточно прав; для операции требуется роль admin
+      description: Недостаточно прав либо недопустимый Origin
       content:
         application/problem+json:
           schema:
@@ -1402,20 +2182,32 @@ components:
         application/problem+json:
           schema:
             $ref: '#/components/schemas/Problem'
+    JsonTooLarge:
+      description: Размер JSON превышает 1 MiB (payload_too_large)
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/Problem'
+    JsonRequired:
+      description: Требуется Content-Type application/json (unsupported_media_type)
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/Problem'
     PayloadTooLarge:
-      description: Размер изображения превышает 10 MiB
+      description: Превышен лимит размера файла, разрешения изображения или тела multipart (payload_too_large)
       content:
         application/problem+json:
           schema:
             $ref: '#/components/schemas/Problem'
     UnsupportedMediaType:
-      description: Формат изображения не поддерживается
+      description: Файл повреждён, формат не поддерживается или отличается от Content-Type (unsupported_media_type)
       content:
         application/problem+json:
           schema:
             $ref: '#/components/schemas/Problem'
     TooManyRequests:
-      description: Превышен лимит попыток регистрации или входа
+      description: Превышен лимит попыток регистрации, входа по паролю или начала OAuth
       content:
         application/problem+json:
           schema:
@@ -1425,7 +2217,7 @@ components:
           description: Через сколько секунд можно повторить запрос
           schema:
             type: integer
-            minimum: 1
+            const: 60
     InternalError:
       description: Внутренняя ошибка; ответ не содержит внутренних деталей или секретов
       content:
